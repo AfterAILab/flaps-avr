@@ -41,4 +41,8 @@
 #define EEPROM_ADDR_OFFSET_HIGHER_BYTE 1 // offset in EEPROM
 #define EEPROM_ADDR_OFFSET_LOWER_BYTE 2  // offset in EEPROM
 #define EEPROM_ADDR_MAGNETIC_ZERO_POSITION_LETTER_INDEX_BYTE 3
+// Copies of the three bytes above, each followed by a checksum. Kept far apart so that one fault does not damage both.
+#define EEPROM_ADDR_SETTINGS_COPY1 64
+#define EEPROM_ADDR_SETTINGS_COPY2 128
+#define POWER_SETTLE_MILLIS 500
 // 2038 steps / 45 letters = 45.28888 steps / letter

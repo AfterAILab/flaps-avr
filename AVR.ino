@@ -4,6 +4,7 @@
 #include <EEPROM.h>
 #include <avr/io.h>
 #include <avr/sleep.h>
+#include <util/crc16.h>
 #include "env.h"
 
 unsigned long lastRotation = 0;
@@ -63,25 +64,8 @@ void setup()
   Serial.print("I2CAddress: ");
   Serial.println(i2cAddress);
 
-  uint8_t restartTimes = EEPROM.read(0);
-  EEPROM.write(0, restartTimes + 1);
-  int magneticZeroPositionLetterIndex = getMagneticZeroPositionLetterIndex();
-  if (magneticZeroPositionLetterIndex < 0 || magneticZeroPositionLetterIndex >= NUM_FLAPS)
-  {
-    EEPROM.write(EEPROM_ADDR_MAGNETIC_ZERO_POSITION_LETTER_INDEX_BYTE, 0);
-    magneticZeroPositionLetterIndex = 0;
-  }
-  getOffset();
-  if (offset < 0 || offset >= STEPS)
-  {
-    EEPROM.write(EEPROM_ADDR_OFFSET_HIGHER_BYTE, 0);
-    EEPROM.write(EEPROM_ADDR_OFFSET_LOWER_BYTE, 0);
-    offset = 0;
-  }
-  // Set before I2C starts, so that the leader never reads zeros during the first calibration
-  vHighByte = offset >> 8;
-  vLowByte = offset & 0xFF;
-  vMagneticZeroPositionLetterIndex = magneticZeroPositionLetterIndex;
+  delay(POWER_SETTLE_MILLIS); // EEPROM can be misread while the supply voltage is still rising
+  loadSettings();             // Before I2C starts, so that the leader never reads zeros during the first calibration
 
   // I2C function assignment
   Wire.begin(i2cAddress);         // i2c address of this unit
@@ -90,6 +74,15 @@ void setup()
   Wire.onRequest(requestHandler); // call-function if master requests unit state
 
   calibrate(true); // home stepper after startup
+
+  // Power is stable by now. Read the settings again in case the first read was wrong, and repair any damaged copy.
+  // Never write defaults here: that would destroy settings that were only misread.
+  int calibratedOffset = offset;
+  if (loadSettings())
+  {
+    saveSettings();
+  }
+  offsetUpdatedFlag = offset != calibratedOffset;
 }
 
 void loop()
@@ -232,17 +225,10 @@ void applyCommands()
   letterReceivedFlag = false;
   interrupts();
 
-  if (offsetUpdateReceived)
+  if (offsetUpdateReceived && newMagneticZeroPositionLetterIndex < NUM_FLAPS)
   {
-    offset = newOffset % STEPS;
-    EEPROM.update(EEPROM_ADDR_OFFSET_HIGHER_BYTE, offset >> 8);
-    EEPROM.update(EEPROM_ADDR_OFFSET_LOWER_BYTE, offset & 0xFF);
-    EEPROM.update(EEPROM_ADDR_MAGNETIC_ZERO_POSITION_LETTER_INDEX_BYTE, newMagneticZeroPositionLetterIndex);
-    noInterrupts();
-    vHighByte = offset >> 8;
-    vLowByte = offset & 0xFF;
-    vMagneticZeroPositionLetterIndex = newMagneticZeroPositionLetterIndex;
-    interrupts();
+    setSettings(newOffset % STEPS, newMagneticZeroPositionLetterIndex);
+    saveSettings();
     Serial.print("Offset received: ");
     Serial.println(offset);
     offsetUpdatedFlag = true;
@@ -280,19 +266,72 @@ int getaddress()
   return address;
 }
 
-// gets magnet sensor offset from EEPROM in steps
-void getOffset()
+void setSettings(int newOffset, uint8_t newMagneticZeroPositionLetterIndex)
 {
-  int highByte = EEPROM.read(EEPROM_ADDR_OFFSET_HIGHER_BYTE);
-  int lowByte = EEPROM.read(EEPROM_ADDR_OFFSET_LOWER_BYTE);
-  offset = highByte << 8 | lowByte;
-  Serial.print("offset: ");
-  Serial.println(offset);
+  offset = newOffset;
+  noInterrupts();
+  vHighByte = offset >> 8;
+  vLowByte = offset & 0xFF;
+  vMagneticZeroPositionLetterIndex = newMagneticZeroPositionLetterIndex;
+  interrupts();
 }
 
-int getMagneticZeroPositionLetterIndex()
+uint8_t settingsChecksum(const uint8_t *settings)
 {
-  return EEPROM.read(EEPROM_ADDR_MAGNETIC_ZERO_POSITION_LETTER_INDEX_BYTE);
+  uint8_t crc = 0xA5; // not 0, so that all-zero storage is invalid
+  for (int i = 0; i < 3; i++)
+  {
+    crc = _crc_ibutton_update(crc, settings[i]);
+  }
+  return crc;
+}
+
+// Load the settings from the first intact copy. Returns false, and uses zeros without saving them, if there is none.
+bool loadSettings()
+{
+  // The original location comes last, as it has no checksum. Older versions of this program only use that one.
+  const int addresses[] = {EEPROM_ADDR_SETTINGS_COPY1, EEPROM_ADDR_SETTINGS_COPY2, EEPROM_ADDR_OFFSET_HIGHER_BYTE};
+  for (int copy = 0; copy < 3; copy++)
+  {
+    uint8_t settings[3];
+    for (int i = 0; i < 3; i++)
+    {
+      settings[i] = EEPROM.read(addresses[copy] + i);
+    }
+    bool hasChecksum = addresses[copy] != EEPROM_ADDR_OFFSET_HIGHER_BYTE;
+    uint16_t savedOffset = (uint16_t)settings[0] << 8 | settings[1];
+    if (savedOffset < STEPS && settings[2] < NUM_FLAPS && (!hasChecksum || EEPROM.read(addresses[copy] + 3) == settingsChecksum(settings)))
+    {
+      setSettings(savedOffset, settings[2]);
+      Serial.print("Settings loaded from copy ");
+      Serial.print(copy + 1);
+      Serial.print(", offset: ");
+      Serial.println(offset);
+      return true;
+    }
+  }
+  setSettings(0, 0);
+  Serial.println("No valid settings found");
+  return false;
+}
+
+// Save all copies one after another, so that losing power halfway damages at most one. Only changed bytes are written.
+void saveSettings()
+{
+  uint8_t settings[4] = {vHighByte, vLowByte, vMagneticZeroPositionLetterIndex};
+  settings[3] = settingsChecksum(settings);
+  for (int i = 0; i < 4; i++)
+  {
+    EEPROM.update(EEPROM_ADDR_SETTINGS_COPY1 + i, settings[i]);
+  }
+  for (int i = 0; i < 4; i++)
+  {
+    EEPROM.update(EEPROM_ADDR_SETTINGS_COPY2 + i, settings[i]);
+  }
+  for (int i = 0; i < 3; i++)
+  {
+    EEPROM.update(EEPROM_ADDR_OFFSET_HIGHER_BYTE + i, settings[i]);
+  }
 }
 
 // doing a calibration of the revolver using the hall sensor
