@@ -4,6 +4,7 @@
 #include <EEPROM.h>
 #include <avr/io.h>
 #include <avr/sleep.h>
+#include <util/crc16.h>
 #include "env.h"
 
 unsigned long lastRotation = 0;
@@ -20,7 +21,8 @@ bool lastInd2 = false;                                                      // s
 bool lastInd3 = false;                                                      // store last status of phase
 bool lastInd4 = false;                                                      // store last status of phase
 bool rotating = false;                                                      // 1 = drum is currently rotating, 0 = drum is standing still
-float remainderSteps = 0;                                                   // remainder steps for precise rotation
+int position = 0;                                                           // drum position in steps since the magnet was reached
+int stepsOffMagnet = 0;                                                     // steps since the sensor last saw the magnet
 int offset;                                                              // Offset for calibration in steps, stored in EEPROM, gets read in setup
 int i2cAddress;
 bool offsetUpdatedFlag = false;
@@ -29,8 +31,12 @@ volatile uint8_t vHighByte;
 volatile uint8_t vLowByte;
 volatile uint8_t vMagneticZeroPositionLetterIndex;
 
-volatile int receivedCommandInts[4];
-volatile bool applyCommandFlag = false;
+// Latest command of each kind, written by the I2C interrupt. Kept apart so that a letter command cannot overwrite an offset update
+// that is still waiting for the motor to stop.
+volatile uint8_t receivedOffsetUpdate[3]; // offset higher byte, offset lower byte, magnetic zero position letter index
+volatile bool offsetUpdateReceivedFlag = false;
+volatile uint8_t receivedLetter[2]; // letter, speed
+volatile bool letterReceivedFlag = false;
 
 const unsigned long WAIT_TIME = 1000;
 unsigned long previousMillis = 0;
@@ -58,20 +64,8 @@ void setup()
   Serial.print("I2CAddress: ");
   Serial.println(i2cAddress);
 
-  uint8_t restartTimes = EEPROM.read(0);
-  EEPROM.write(0, restartTimes + 1);
-  int magneticZeroPositionLetterIndex = getMagneticZeroPositionLetterIndex();
-  if (magneticZeroPositionLetterIndex < 0 || magneticZeroPositionLetterIndex >= NUM_FLAPS)
-  {
-    EEPROM.write(EEPROM_ADDR_MAGNETIC_ZERO_POSITION_LETTER_INDEX_BYTE, 0);
-  }
-  getOffset();
-  if (offset < 0 || offset >= STEPS)
-  {
-    EEPROM.write(EEPROM_ADDR_OFFSET_HIGHER_BYTE, 0);
-    EEPROM.write(EEPROM_ADDR_OFFSET_LOWER_BYTE, 0);
-  }
-
+  delay(POWER_SETTLE_MILLIS); // EEPROM can be misread while the supply voltage is still rising
+  loadSettings();             // Before I2C starts, so that the leader never reads zeros during the first calibration
 
   // I2C function assignment
   Wire.begin(i2cAddress);         // i2c address of this unit
@@ -80,19 +74,20 @@ void setup()
   Wire.onRequest(requestHandler); // call-function if master requests unit state
 
   calibrate(true); // home stepper after startup
+
+  // Power is stable by now. Read the settings again in case the first read was wrong, and repair any damaged copy.
+  // Never write defaults here: that would destroy settings that were only misread.
+  int calibratedOffset = offset;
+  if (loadSettings())
+  {
+    saveSettings();
+  }
+  offsetUpdatedFlag = offset != calibratedOffset;
 }
 
 void loop()
 {
-  vHighByte = EEPROM.read(EEPROM_ADDR_OFFSET_HIGHER_BYTE);
-  vLowByte = EEPROM.read(EEPROM_ADDR_OFFSET_LOWER_BYTE);
-  vMagneticZeroPositionLetterIndex = EEPROM.read(EEPROM_ADDR_MAGNETIC_ZERO_POSITION_LETTER_INDEX_BYTE);
-
-  if (applyCommandFlag)
-  {
-    applyCommand();
-    applyCommandFlag = false;
-  }
+  applyCommands();
 
   if (offsetUpdatedFlag)
   {
@@ -137,42 +132,27 @@ void rotateToLetter(int toLetter, int stepperSpeed)
   lastRotation = currentMillis;
   Serial.print("rotateToLetter: go to letter: ");
   Serial.println(letters[toLetter]);
-  int rawDistance = toLetter - displayedLetter;
-  int modDistance = (rawDistance + NUM_FLAPS) % NUM_FLAPS;
-  int distance = modDistance == 0 ? NUM_FLAPS : modDistance; // showing the next letter is difficult, so we make a full revolution
+  int target = (offset + (long)toLetter * STEPS / NUM_FLAPS) % STEPS;
+  int remaining = (target - position + STEPS) % STEPS;
+  if (toLetter == displayedLetter && remaining < STEPS / 2)
+  {
+    remaining += STEPS; // same letter at a new speed, so make a full revolution
+  }
   startMotor();
   stepper.setSpeed(stepperSpeed);
-  float stepsPerLetter = (float)STEPS / (float)NUM_FLAPS;
-  int stepsPerLetterInt = (int)stepsPerLetter;
-  float remainderStepsPerLetter = stepsPerLetter - stepsPerLetterInt;
-  int magneticZeroPositionLetterIndex = getMagneticZeroPositionLetterIndex();
-  for (int i = 0; i < distance; i++, displayedLetter++)
+  while (remaining > 0)
   {
-    if ((displayedLetter + 1) % NUM_FLAPS == magneticZeroPositionLetterIndex)
+    remaining--;
+    if (stepDrum())
     {
-      // reaching marker, go to calibrated offset position
-      for (int j = 0; j < stepsPerLetter * 2; j++)
+      // At the magnet the true position is 0. Correct any drift and adjust the remaining distance by the same amount.
+      int drift = position < STEPS / 2 ? -position : STEPS - position;
+      position = 0;
+      remaining -= drift;
+      if (remaining < -(STEPS / NUM_FLAPS / 2))
       {
-        bool magnetDetected = digitalRead(HALLPIN) == 0; // TCS40DPR outputs 0 when detected strong magnetic field
-        if (magnetDetected)
-        {
-          continue;
-        }
-        stepper.step(ROTATIONDIRECTION * 3);
+        remaining += STEPS; // already past the letter, so go around again
       }
-      Serial.println("revolver calibrated");
-      remainderSteps = 0;
-      continue;
-    }
-    remainderSteps += remainderStepsPerLetter;
-    if (remainderSteps >= 1)
-    {
-      stepper.step(ROTATIONDIRECTION * (stepsPerLetterInt + 1)); // rotate to new letter
-      remainderSteps -= 1;
-    }
-    else
-    {
-      stepper.step((int)ROTATIONDIRECTION * stepsPerLetterInt); // rotate to new letter
     }
   }
   // store new position
@@ -182,47 +162,83 @@ void rotateToLetter(int toLetter, int stepperSpeed)
   stopMotor();
 }
 
+// Move the drum by one step. Returns true when it has just reached the magnet.
+bool stepDrum()
+{
+  stepper.step(ROTATIONDIRECTION);
+  position = (position + 1) % STEPS;
+  bool magnetDetected = digitalRead(HALLPIN) == 0; // TCS40DPR outputs 0 when detected strong magnetic field
+  if (!magnetDetected)
+  {
+    stepsOffMagnet++;
+    if (stepsOffMagnet > STEPS)
+    {
+      stepsOffMagnet = STEPS; // avoid overflow if the sensor never sees the magnet
+    }
+    return false;
+  }
+  // Ignore flicker at the edges of the magnet: the drum must have been clear of it for a whole flap
+  bool reached = stepsOffMagnet >= STEPS / NUM_FLAPS;
+  stepsOffMagnet = 0;
+  return reached;
+}
+
 // NOTE: It is advised not to use Serial in interrupt routines
 void commandHandler(int numBytes)
 {
+  uint8_t bytes[4] = {0};
   for (int i = 0; i < numBytes; i++)
   {
-    receivedCommandInts[i] = Wire.read();
+    uint8_t value = Wire.read(); // read everything, as Wire drops the next message otherwise
+    if (i < 4)
+    {
+      bytes[i] = value;
+    }
   }
-  applyCommandFlag = true;
+
+  if (numBytes == 4 && bytes[0] == COMMAND_UPDATE_OFFSET)
+  {
+    receivedOffsetUpdate[0] = bytes[1];
+    receivedOffsetUpdate[1] = bytes[2];
+    receivedOffsetUpdate[2] = bytes[3];
+    offsetUpdateReceivedFlag = true;
+  }
+  else if (numBytes == 3 && bytes[0] == COMMAND_SHOW_LETTER)
+  {
+    receivedLetter[0] = bytes[1];
+    receivedLetter[1] = bytes[2];
+    letterReceivedFlag = true;
+  }
 }
 
-void applyCommand() {
-  // Write received bytes to correct variables
-  int kind = receivedCommandInts[0];
+void applyCommands()
+{
+  // Copy the commands with interrupts off, so that a new one cannot change them halfway
+  noInterrupts();
+  bool offsetUpdateReceived = offsetUpdateReceivedFlag;
+  uint16_t newOffset = (uint16_t)receivedOffsetUpdate[0] << 8 | receivedOffsetUpdate[1];
+  uint8_t newMagneticZeroPositionLetterIndex = receivedOffsetUpdate[2];
+  offsetUpdateReceivedFlag = false;
+  bool letterReceived = letterReceivedFlag;
+  uint8_t newLetter = receivedLetter[0];
+  uint8_t newSpeed = receivedLetter[1];
+  letterReceivedFlag = false;
+  interrupts();
 
-  Serial.print("Command received: ");
-  Serial.println(kind);
-
-  if (kind == COMMAND_UPDATE_OFFSET)
+  if (offsetUpdateReceived && newMagneticZeroPositionLetterIndex < NUM_FLAPS)
   {
-    vHighByte = receivedCommandInts[EEPROM_ADDR_OFFSET_HIGHER_BYTE];
-    vLowByte = receivedCommandInts[EEPROM_ADDR_OFFSET_LOWER_BYTE];
-    vMagneticZeroPositionLetterIndex = receivedCommandInts[EEPROM_ADDR_MAGNETIC_ZERO_POSITION_LETTER_INDEX_BYTE];
-    offset = vHighByte << 8 | vLowByte;
-
-    EEPROM.update(EEPROM_ADDR_OFFSET_HIGHER_BYTE, receivedCommandInts[EEPROM_ADDR_OFFSET_HIGHER_BYTE]);
-    EEPROM.update(EEPROM_ADDR_OFFSET_LOWER_BYTE, receivedCommandInts[EEPROM_ADDR_OFFSET_LOWER_BYTE]);
-    EEPROM.update(EEPROM_ADDR_MAGNETIC_ZERO_POSITION_LETTER_INDEX_BYTE, receivedCommandInts[EEPROM_ADDR_MAGNETIC_ZERO_POSITION_LETTER_INDEX_BYTE]);
+    setSettings(newOffset % STEPS, newMagneticZeroPositionLetterIndex);
+    saveSettings();
+    Serial.print("Offset received: ");
+    Serial.println(offset);
     offsetUpdatedFlag = true;
   }
-  else if (kind == COMMAND_SHOW_LETTER)
+
+  // A speed of 0 would make the stepper library wait for over an hour per step
+  if (letterReceived && newLetter < NUM_FLAPS && newSpeed > 0)
   {
-    letterNumber = receivedCommandInts[1];
-    stepperSpeed = receivedCommandInts[2];
-    Serial.print("Letter received: ");
-    Serial.print(letters[letterNumber]);
-    Serial.print(" Speed: ");
-    Serial.println(stepperSpeed);
-  }
-  else
-  {
-    Serial.println("Unknown command");
+    letterNumber = newLetter;
+    stepperSpeed = newSpeed;
   }
 }
 
@@ -250,19 +266,72 @@ int getaddress()
   return address;
 }
 
-// gets magnet sensor offset from EEPROM in steps
-void getOffset()
+void setSettings(int newOffset, uint8_t newMagneticZeroPositionLetterIndex)
 {
-  int highByte = EEPROM.read(EEPROM_ADDR_OFFSET_HIGHER_BYTE);
-  int lowByte = EEPROM.read(EEPROM_ADDR_OFFSET_LOWER_BYTE);
-  offset = highByte << 8 | lowByte;
-  Serial.print("offset: ");
-  Serial.println(offset);
+  offset = newOffset;
+  noInterrupts();
+  vHighByte = offset >> 8;
+  vLowByte = offset & 0xFF;
+  vMagneticZeroPositionLetterIndex = newMagneticZeroPositionLetterIndex;
+  interrupts();
 }
 
-int getMagneticZeroPositionLetterIndex()
+uint8_t settingsChecksum(const uint8_t *settings)
 {
-  return EEPROM.read(EEPROM_ADDR_MAGNETIC_ZERO_POSITION_LETTER_INDEX_BYTE);
+  uint8_t crc = 0xA5; // not 0, so that all-zero storage is invalid
+  for (int i = 0; i < 3; i++)
+  {
+    crc = _crc_ibutton_update(crc, settings[i]);
+  }
+  return crc;
+}
+
+// Load the settings from the first intact copy. Returns false, and uses zeros without saving them, if there is none.
+bool loadSettings()
+{
+  // The original location comes last, as it has no checksum. Older versions of this program only use that one.
+  const int addresses[] = {EEPROM_ADDR_SETTINGS_COPY1, EEPROM_ADDR_SETTINGS_COPY2, EEPROM_ADDR_OFFSET_HIGHER_BYTE};
+  for (int copy = 0; copy < 3; copy++)
+  {
+    uint8_t settings[3];
+    for (int i = 0; i < 3; i++)
+    {
+      settings[i] = EEPROM.read(addresses[copy] + i);
+    }
+    bool hasChecksum = addresses[copy] != EEPROM_ADDR_OFFSET_HIGHER_BYTE;
+    uint16_t savedOffset = (uint16_t)settings[0] << 8 | settings[1];
+    if (savedOffset < STEPS && settings[2] < NUM_FLAPS && (!hasChecksum || EEPROM.read(addresses[copy] + 3) == settingsChecksum(settings)))
+    {
+      setSettings(savedOffset, settings[2]);
+      Serial.print("Settings loaded from copy ");
+      Serial.print(copy + 1);
+      Serial.print(", offset: ");
+      Serial.println(offset);
+      return true;
+    }
+  }
+  setSettings(0, 0);
+  Serial.println("No valid settings found");
+  return false;
+}
+
+// Save all copies one after another, so that losing power halfway damages at most one. Only changed bytes are written.
+void saveSettings()
+{
+  uint8_t settings[4] = {vHighByte, vLowByte, vMagneticZeroPositionLetterIndex};
+  settings[3] = settingsChecksum(settings);
+  for (int i = 0; i < 4; i++)
+  {
+    EEPROM.update(EEPROM_ADDR_SETTINGS_COPY1 + i, settings[i]);
+  }
+  for (int i = 0; i < 4; i++)
+  {
+    EEPROM.update(EEPROM_ADDR_SETTINGS_COPY2 + i, settings[i]);
+  }
+  for (int i = 0; i < 3; i++)
+  {
+    EEPROM.update(EEPROM_ADDR_OFFSET_HIGHER_BYTE + i, settings[i]);
+  }
 }
 
 // doing a calibration of the revolver using the hall sensor
@@ -272,41 +341,31 @@ int calibrate(bool initialCalibration)
   rotating = true;
   stepper.setSpeed(stepperSpeed);
 
-  // Kick off
-  bool magnetDetected = digitalRead(HALLPIN) == 0; // TCS40DPR outputs 0 when detected strong magnetic field
-  if (magnetDetected)
-  {
-    stepper.step(ROTATIONDIRECTION * (STEPS / NUM_FLAPS) * (NUM_FLAPS - 1));
-  }
-
+  // Two revolutions, as the first pass is ignored if the drum starts on or just before the magnet
   for (int steps = 0; steps < STEPS * 2; steps++)
   {
-    bool magnetDetected = digitalRead(HALLPIN) == 0; // TCS40DPR outputs 0 when detected strong magnetic field
-    Serial.print("calibrate: magnet detected: ");
-    Serial.println(magnetDetected);
-    if (!magnetDetected)
+    if (!stepDrum())
     {
-      // not reached yet
-      stepper.step(ROTATIONDIRECTION * 3);
       continue;
     }
-    else
+    // reached marker, go to calibrated offset position
+    position = 0;
+    while (position < offset)
     {
-      // reached marker, go to calibrated offset position
-      stepper.step(ROTATIONDIRECTION * offset); // TODO: check if this is correct
-      displayedLetter = 0;
-      remainderSteps = 0;
-      Serial.println("revolver calibrated");
-      // Only stop motor for initial calibration
-      if (initialCalibration)
-      {
-        stopMotor();
-      }
-      return steps;
+      stepDrum();
     }
+    displayedLetter = 0;
+    Serial.println("revolver calibrated");
+    // Only stop motor for initial calibration
+    if (initialCalibration)
+    {
+      stopMotor();
+    }
+    return steps;
   }
   // seems that there is a problem with the marker or the sensor. turn of the motor to avoid overheating.
   displayedLetter = 0;
+  position = offset;
   Serial.println("calibration revolver failed");
   stopMotor();
   return -1;
